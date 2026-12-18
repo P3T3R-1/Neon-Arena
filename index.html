@@ -1675,10 +1675,11 @@ SOFTWARE.
               </div>
             </div>
 
+            <button type="button" class="pill-btn hidden" id="cancel-connect">CANCEL CONNECTION</button>
             <!-- Active Party Lobby View -->
             <div id="duel-lobby-view" class="hidden">
               <div class="invite-code-card">
-                <div class="invite-code-label">6-DIGIT PARTY INVITE CODE</div>
+                <div class="invite-code-label">6-DIGIT PARTY INVITE CODE · V3</div>
                 <div class="invite-code-val" id="duel-party-code">------</div>
                 <div class="invite-actions">
                   <button type="button" id="btn-copy-code" class="pill-btn" style="flex:0 1 auto;padding:6px 14px;">COPY CODE</button>
@@ -4352,17 +4353,17 @@ SOFTWARE.
         const snapshot = structuredClone(message);
         queueMicrotask(() => deliver(snapshot));
       } };
-      function accept(channel) {
+      function accept(channel, drop=()=>{}) {
         const visitor = {
           id: 'guest', lastEntry: 0,
           write(message) {
             if(message.type==='state' && channel.dataChannel?.bufferedAmount>16384) return;
-            if(channel.open) channel.send(message);
+            if(channel.open) {try {channel.send(message);} catch {channel.close();}}
           }
         };
         let released=false;
         let count = 0, since = Date.now();
-        const expiry = setTimeout(() => { if (!visitor.room) channel.close(); }, 22000);
+        const expiry = setTimeout(() => { if (!visitor.room) {release(); channel.close();} }, 25000);
         channel.on('data', message => {
           if(released) return;
           if (Date.now() - since >= 1000) { count = 0; since = Date.now(); }
@@ -4375,6 +4376,7 @@ SOFTWARE.
         });
         function release() {
           released=true;
+          drop();
           clearTimeout(expiry);
           leave(visitor);
         }
@@ -4437,12 +4439,18 @@ SOFTWARE.
     function connectDirect(request, attempt=0) {
       const hosting=request.type==='create';
       const code=hosting ? newPartyCode() : request.code;
-      const roomId='nvfps-v1-'+code;
+      const roomId='neon-arena-v3-'+code;
       let directory, peer, timer, retry, room, connected=false;
       const pipes=new Set();
+      function busy(value){
+        for(const id of ['btn-create-party','btn-join-party','duel-join-code']) document.getElementById(id).disabled=value;
+        document.getElementById('cancel-connect').classList.toggle('hidden',!value);
+      }
+      busy(true);
       const link=directLink={send:()=>false, close(){
         clearTimeout(timer);
         clearTimeout(retry);
+        busy(false);
         directory?.close();
         peer?.destroy();
         for(const p of pipes) p.close();
@@ -4462,6 +4470,7 @@ SOFTWARE.
         if(message.type==='room'){
           if(message.role!==(hosting?'host':'guest') || message.data?.code!==code) return;
           connected=true;
+          busy(false);
           clearTimeout(timer);
           pendingEntry=null;
         }
@@ -4474,20 +4483,19 @@ SOFTWARE.
         link.send=message=>{
           if(!channel.open) return false;
           if(message.type==='state' && channel.dataChannel?.bufferedAmount>16384) return false;
-          channel.send(message);
-          return true;
+          try {channel.send(message);return true;}
+          catch {fail('Connection lost. Please join again.');return false;}
         };
-        link.send(request);
-        pingTimer=setInterval(()=>sendRelay({type:'ping',time:performance.now()}),2500);
+        const join=()=>{
+          if(!current() || !link.send(request)) return;
+          connectionStatus('JOINING','','Waiting for the host to confirm…');
+          pingTimer=setInterval(()=>sendRelay({type:'ping',time:performance.now()}),2500);
+        };
+        if(channel.open) join(); else channel.on('open',join);
       }
-      function openRoom(localOnly){
+      function openRoom(){
         if(room || !current()) return;
         clearTimeout(timer);
-        if(localOnly){
-          if(!directory) return fail('Party service unreachable. Check your internet connection.');
-          const old=peer; peer=null; old?.destroy();
-          link.localOnly=true;
-        }
         room=makeDirectRoom(code,deliver);
         link.send=m=>{room.dispatch(m);return true;};
         if(directory) directory.onmessage=({data:id})=>{
@@ -4500,76 +4508,78 @@ SOFTWARE.
         };
         link.send(request);
       }
-      function startNetwork(second=false){
+      function startNetwork(){
         if(!current()) return;
-        clearTimeout(timer);
-        const old=peer; peer=null; old?.destroy();
-        const config=structuredClone(window.peerjs?.util?.defaultConfig || {
-          iceServers:[{urls:'stun:stun.l.google.com:19302'},
-            {urls:['turn:eu-0.turn.peerjs.com:3478','turn:us-0.turn.peerjs.com:3478'],username:'peerjs',credential:'peerjsp'}]
-        });
-        for(const server of config.iceServers){
-          const urls=[].concat(server.urls);
-          server.urls=urls.concat(urls.filter(u=>u.startsWith('turn:')&&!u.includes('?')).map(u=>u+'?transport=tcp'));
+        const label='neon-arena-v3';
+        let path=null;
+        function timeout(reason){
+          clearTimeout(timer);
+          timer=setTimeout(()=>fail(reason),25000);
         }
-        if(second) config.iceTransportPolicy='relay';
-        const peerId=hosting?roomId:'nvguest-'+crypto.randomUUID();
-        try {peer=new Peer(peerId,{secure:true,config});}
-        catch {return hosting?openRoom(true):fail('Cannot start WebRTC in this browser.');}
-        const active=peer;
-        const live=()=>current() && peer===active;
-        let found=false, opening=false;
-        function blocked(){
-          if(!live() || connected || opening) return;
-          if(hosting) return openRoom(true);
-          if(!second && found){
-            connectionStatus('RETRYING','','Trying a relayed connection…');
-            return startNetwork(true);
-          }
-          fail(found?'Direct and relay paths failed. Try another network or a hosted game server.':'Party service unreachable. Check internet or network filters.');
-        }
-        timer=setTimeout(blocked,12000);
+        timeout('Party service timed out. Check your internet connection.');
+        try { peer=hosting ? new Peer(roomId) : new Peer(); }
+        catch {return fail('Could not start WebRTC.');}
         peer.on('error',err=>{
-          if(!live()) return;
+          if(!current()) return;
           if(hosting && err.type==='unavailable-id' && !room && attempt<5){
-            directLink=null;link.close();return connectDirect(request,attempt+1);
+            directLink=null;
+            link.close();
+            return connectDirect(request,attempt+1);
           }
-          if(connected){
-            if(hosting && !active.destroyed) return;
-            if(!active.destroyed && ['network','socket-error','socket-closed'].includes(err.type)) return;
-            return fail('Connection lost. Rejoin the party.');
-          }
-          if(err.type==='peer-unavailable') return fail('Party not found. Check the code and keep the host tab open.');
-          blocked();
-        });
-        peer.on('close',()=>{if(live()) connected?fail('Party service closed.'):blocked();});
-        peer.on('disconnected',()=>{
-          if(!live() || active.destroyed || !connected) return;
-          clearTimeout(retry);
-          retry=setTimeout(()=>{if(live() && active.disconnected && !active.destroyed) {
-            try{active.reconnect();}catch{fail('Party service disconnected.');}
-          }},1500);
-        });
-        peer.once('open',()=>{
-          if(!live()) return;
-          if(hosting){
-            openRoom(false);
-            active.on('connection',ch=>{if(live()) {monitorPath(ch);room.accept(ch);}else ch.close();});
+          if(path?.open && connected) return;
+          if(hosting && room && !peer.destroyed && !peer.disconnected){
+            if(!duel.partyData?.guestId) connectionStatus('WAITING','','Join failed ('+err.type+'). Ask your friend to retry.');
             return;
           }
-          found=true;
-          const ch=active.connect(roomId,{reliable:true,serialization:'json'});
-          if(!ch) return blocked();
+          fail(err.type==='peer-unavailable'?'Match not found. Check the code and make sure both players updated.':
+            'Lobby error ('+err.type+'). Try again.');
+        });
+        peer.on('disconnected',()=>{
+          if(!current() || peer.destroyed) return;
+          if(!connected) return fail('Lobby disconnected. Please retry.');
+          clearTimeout(retry);
+          retry=setTimeout(()=>{
+            if(!current() || !peer.disconnected) return;
+            try {peer.reconnect();} catch {if(!path?.open) fail('Lobby disconnected. Create a new code.');}
+          },1000);
+          if(hosting && !duel.partyData?.guestId){
+            connectionStatus('RECONNECTING','','Wait before sharing the code.');
+            timeout('Registration lost. Create a new party.');
+          }
+        });
+        peer.on('close',()=>fail('Party service closed. Please retry.'));
+        peer.on('connection',ch=>{
+          if(!current() || !hosting || !room || ch.label!==label || path || duel.partyData?.guestId){
+            ch.on('error',()=>{});
+            ch.on('open',()=>{
+              try {ch.send({type:'error',message:'Party is full or incompatible.'});}catch{}
+              setTimeout(()=>ch.close(),500);
+            });
+            return;
+          }
+          path=ch;
+          connectionStatus('CONNECTING','','Friend found. Connecting…');
+          const release=()=>{
+            if(path!==ch) return;
+            path=null;
+            if(current() && !duel.partyData?.guestId) updateLobbyUI();
+          };
+          ch.on('close',release);
+          ch.on('error',release);
           monitorPath(ch);
-          ch.on('error',blocked);
-          ch.on('close',blocked);
-          ch.on('open',()=>{
-            if(!live()) return ch.close();
-            opening=true;
-            clearTimeout(timer);
-            timer=setTimeout(()=>fail('Host did not acknowledge the join. Try again.'),8000);
-            attach(ch);
-          });
+          room.accept(ch,release);
+        });
+        peer.on('open',()=>{
+          if(!current()) return;
+          if(connected){clearTimeout(timer);updateLobbyUI();return;}
+          if(hosting) return openRoom();
+          connectionStatus('JOINING','','Connecting to party '+code+'…');
+          timeout('Host connection timed out. Keep both game tabs open and check the network.');
+          try {path=peer.connect(roomId,{label,serialization:'json',reliable:true});}
+          catch {return fail('Unable to contact the host.');}
+          if(!path) return fail('Cannot open this match.');
+          monitorPath(path);
+          attach(path);
         });
       }
       connectionStatus('CONNECTING','',hosting?'Creating a six-digit party…':'Contacting the host…');
@@ -4623,7 +4633,7 @@ SOFTWARE.
           connectionStatus('HTTPS REQUIRED', 'warn', 'Open the game in a WebRTC browser over HTTPS or localhost.');
           return;
         }
-        connectionStatus('DIRECT', 'online', 'Create or join with six digits. PeerJS connects the players over the internet.');
+        connectionStatus('READY', 'online', 'Create a party or enter six digits. Keep both tabs open.');
         return;
       }
       connectionStatus('CONNECTING', '', 'Connecting to the arena server…');
@@ -4830,7 +4840,6 @@ SOFTWARE.
       btnStart.disabled = !canStart;
       btnStart.style.opacity = canStart ? '1' : '0.45';
       btnStart.textContent = canStart ? 'START 1V1 DUEL' : (p.guestId ? 'WAITING FOR READY' : 'WAITING FOR RIVAL');
-      if(directLink?.localOnly && !p.guestId) return connectionStatus('LOCAL ONLY','warn','Party service offline. Only another tab in this browser can join.');
       connectionStatus(directMode ? 'DIRECT' : 'ONLINE', 'online', p.status === 'ended' ? 'Waiting for both players to choose rematch.' :
         p.guestId ? 'Both players must be ready. The host starts the duel.' : 'Share your code with the other player.');
     }
@@ -5703,6 +5712,7 @@ SOFTWARE.
     function boot() {
       initThree();
       setupUIAndInputs();
+      document.getElementById('cancel-connect').onclick=()=>{if(pendingEntry){disconnectRelay();connectRelay();}};
       animate();
     }
     try { boot(); } catch(err) {
