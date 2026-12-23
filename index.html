@@ -1685,7 +1685,7 @@ SOFTWARE.
             <!-- Active Party Lobby View -->
             <div id="duel-lobby-view" class="hidden">
               <div class="invite-code-card">
-                <div class="invite-code-label">6-DIGIT PARTY INVITE CODE · V4</div>
+                <div class="invite-code-label">6-DIGIT PARTY INVITE CODE · V5.4</div>
                 <div class="invite-code-val" id="duel-party-code">------</div>
                 <div class="invite-actions">
                   <button type="button" id="btn-copy-code" class="pill-btn" style="flex:0 1 auto;padding:6px 14px;">COPY CODE</button>
@@ -5733,6 +5733,216 @@ SOFTWARE.
     }
 
     // Start cleanly after window load
+        // Neon Arena V5: wave reinforcements
+    (function installElites(){
+      const originalSpawn=spawnEnemy, originalDamage=damageEnemy, originalUpdate=updateEnemies;
+      let summoning=false, weaponBag=[], reinforcementId=100000;
+      const active=()=>config.mode==='waves' && stats.wave>=5;
+      const troops=()=>enemies.filter(e=>e.alive&&!e.boss);
+      const ray=new THREE.Raycaster();
+      function nextWeapon(){
+        if(!weaponBag.length) weaponBag=[0,1,2,3,4];
+        return weaponBag.splice(Math.floor(Math.random()*weaponBag.length),1)[0];
+      }
+      function promote(e){
+        const index=nextWeapon(), w=WEAPONS[index];
+        const kit=new THREE.Group();
+        e.group.add(kit);
+        const gun=buildRivalMiniWeapon(index);
+        gun.scale.multiplyScalar(1.35);
+        gun.position.set(-.42,1.22,.46);
+        kit.add(gun);
+        const gold=new THREE.MeshBasicMaterial({color:0xffc448});
+        for(const x of [-.52,.52]){
+          const plate=new THREE.Mesh(new THREE.BoxGeometry(.32,.18,.55),gold);
+          plate.position.set(x,1.53,0);kit.add(plate);
+        }
+        
+        e.elite={kit,gun,w,delay:1.6+Math.random(),left:0};
+        e.fireTimer=1e6;
+      }
+      function balance(){
+        const live=troops(), elite=live.filter(e=>e.elite);
+        while(elite.length>Math.floor(live.length/2)){
+          const e=elite.pop();
+          e.group.remove(e.elite.kit);disposeObject(e.elite.kit);
+          e.elite=null;e.fireTimer=1.1;
+        }
+      }
+      spawnEnemy=function(...args){
+        const before=enemies.length, out=originalSpawn(...args);
+        if(!summoning && active() && stats.wave%5 && enemies.length>before){
+          const live=troops(), e=enemies[enemies.length-1];
+          const target=Math.min(Math.floor(live.length/2),1+Math.floor((stats.wave-6)/3));
+          if(e.alive&&!e.boss && live.filter(b=>b.elite).length<target) promote(e);
+        }
+        return out;
+      };
+      function summon(){
+        const savedWave=stats.wave, before=enemies.length;
+        summoning=true;
+        try{
+          // Use V4's ordinary safe spawn and collision checks for both soldiers.
+          stats.wave=savedWave-1;
+          for(let n=0;n<2;n++) originalSpawn(reinforcementId++);
+        }finally{stats.wave=savedWave;summoning=false;}
+        const fresh=enemies.slice(before).filter(e=>e.alive&&!e.boss);
+        if(fresh.length===2){
+          promote(fresh[1]);
+          showToast('BOSS REINFORCEMENTS');
+        }
+        balance();updateHUD();
+      }
+      damageEnemy=function(e,...args){
+        const wasAlive=e.alive;
+        const out=originalDamage(e,...args);
+        if(active() && wasAlive && !e.alive) balance();
+        return out;
+      };
+      function distanceToWall(start,dir,range){
+        ray.set(start,dir);ray.far=range;
+        return ray.intersectObjects(raycastMeshes,false)[0]?.distance ?? Infinity;
+      }
+      function attack(e,dt){
+        const a=e.elite,w=a.w;
+        e.fireTimer=1e6;
+        a.delay-=dt;
+        const eye=e.group.position.clone();eye.y+=1.46;
+        const center=player.pos.clone();center.y+=player.crouched?.60:1.1;
+        const aim=center.clone().sub(eye), range=aim.length();
+        if(range<.01)return;
+        aim.normalize();
+        a.gun.rotation.x=-Math.asin(aim.y);
+        if(a.delay>0 || range>52)return;
+        if(distanceToWall(eye,aim,range)<range){a.left=0;a.delay=.15;return;}
+        const origin=eye.clone().addScaledVector(aim,Math.min(.62,range*.4));
+        if(!a.left)a.left=w.id==='smg'?5:w.id==='pulse'?3:1;
+        const spread=w.spread+.022;
+        const damage=Math.round(w.damage*.5);
+        for(let i=0;i<w.pellets;i++){
+          const dir=aim.clone();
+          dir.x+=(Math.random()*2-1)*spread;
+          dir.y+=(Math.random()*2-1)*spread;
+          dir.z+=(Math.random()*2-1)*spread;
+          dir.normalize();
+          if(w.id==='nova'){
+            const orb=new THREE.Mesh(new THREE.SphereGeometry(.18,10,10),new THREE.MeshBasicMaterial({color:w.color}));
+            orb.position.copy(origin);scene.add(orb);
+            projectiles.push({mesh:orb,vel:dir.multiplyScalar(w.projSpeed*.65),life:3.5,
+              fromPlayer:false,damage,color:w.color,eliteNova:true});
+            continue;
+          }
+          const wall=distanceToWall(origin,dir,100);
+          const hit=new THREE.Ray(origin,dir).intersectSphere(new THREE.Sphere(center,player.crouched?.36:.46),new THREE.Vector3());
+          const landed=hit && origin.distanceTo(hit)<wall;
+          const end=landed?hit:origin.clone().addScaledVector(dir,Math.min(100,wall));
+          spawnBeam(origin,end,w.color,w.id==='rail'?.24:.12,w.id==='rail'?.04:.02);
+          if(landed && player.health>0)damagePlayer(damage);
+        }
+        sfx.shoot(w.id);
+        a.left--;
+        a.delay=a.left?w.fireRate*1.35:({pulse:1.7,scatter:2.4,smg:1.8,rail:3.6,nova:3.2})[w.id]+Math.random()*.55;
+      }
+      updateEnemies=function(dt){
+        if(!active())return originalUpdate(dt);
+        for(const e of enemies)if(e.alive&&e.elite)e.fireTimer=1e6;
+        originalUpdate(dt);
+        if(gameState!=='playing')return;
+        const boss=enemies.find(e=>e.alive&&e.boss);
+        if(boss){
+          boss.calls??=0;
+          const thresholds=stats.wave===5?[.60]:[.70,.30];
+          if(boss.calls<thresholds.length && boss.hp<=boss.maxHp*thresholds[boss.calls]){
+            boss.calls++;summon();
+          }
+        }
+        for(const e of enemies)if(e.alive&&e.elite&&player.health>0)attack(e,dt);
+      };
+    })();
+    // Let players clear the wall before returning them.
+    
+
+        // Let players clear the wall before returning them.
+    
+
+        // Let players clear the wall before returning them.
+    (function installEscapeReturn(){
+      const originalUpdate=updatePlayer, originalStart=startMatch, originalBots=updateEnemies;
+      let safe=null,returnAt=null;
+      function limit(pos,vel,margin){
+        const edge=config.arenaSize/2-margin;
+        let changed=false;
+        for(const axis of ['x','z']){
+          if(Math.abs(pos[axis])<=edge) continue;
+          pos[axis]=Math.sign(pos[axis])*edge;
+          if(vel && vel[axis]*pos[axis]>0)vel[axis]=0;
+          changed=true;
+        }
+        return changed;
+      }
+      let popup,hideTimer;
+      function taunt(){
+        if(!popup){
+          popup=document.createElement('div');
+          popup.setAttribute('role','status');
+          popup.style.cssText='position:fixed;left:50%;top:27%;transform:translateX(-50%);width:max-content;max-width:90vw;box-sizing:border-box;padding:12px 22px;z-index:99999;background:#080e21ee;color:#fff;border:1px solid #00f5ff;border-radius:10px;box-shadow:0 0 24px #00f5ff44;font:700 clamp(15px,2vw,22px) system-ui;text-align:center;pointer-events:none;text-transform:none';
+          document.body.appendChild(popup);
+        }
+        popup.textContent='YOU TRIED, BUT I WAS THERE FIRST';
+        popup.hidden=false;
+        clearTimeout(hideTimer);
+        hideTimer=setTimeout(()=>{popup.hidden=true},3000);
+      }
+      function guard(){
+        const p=player.pos, v=player.vel;
+        const distance=Math.max(Math.abs(p.x),Math.abs(p.z));
+        const half=config.arenaSize/2;
+        const invalid=!Number.isFinite(p.x+p.y+p.z);
+        const outside=p.y<-.35 || distance>half+1.6;
+        if(!outside) returnAt=null;
+        if(invalid || outside){
+          if(!invalid){
+            const now=performance.now();
+            if(returnAt===null) returnAt=now+3000+Math.random()*2000;
+            if(now<returnAt) return;
+          }
+          returnAt=null;
+          if(safe)p.copy(safe);
+          else p.set(0,0,0);
+          v.set(0,0,0);
+          player.onGround=false;
+          player.coyoteTime=0;
+          camera.position.set(p.x,p.y+player.eyeHeight,p.z);
+          camera.updateMatrixWorld(true);
+          taunt();
+          return;
+        }
+        if(player.onGround && p.y>=0 && p.y<7.45 && distance<half-1){
+          if(!safe)safe=p.clone();else safe.copy(p);
+        }
+      }
+      startMatch=function(...args){
+        safe=null;returnAt=null;
+        if(popup)popup.hidden=true;
+        const result=originalStart(...args);
+        guard();
+        return result;
+      };
+      updatePlayer=function(...args){
+        guard();
+        const result=originalUpdate(...args);
+        guard();
+        return result;
+      };
+      updateEnemies=function(...args){
+        const result=originalBots(...args);
+        for(const bot of enemies){
+          if(bot.alive) limit(bot.group.position,bot.vel,Math.max(.65,bot.radius||0));
+        }
+        return result;
+      };
+    })();
+
     function boot() {
       initThree();
       setupUIAndInputs();
